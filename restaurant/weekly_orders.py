@@ -51,7 +51,12 @@ def item2(item):
     wacky_exclude = any(sub in item_lower for sub in cfg.WACKY_TOAST_EXCLUDE)
     if wacky_match and not wacky_exclude:
         return "Wacky+Toast"
+    if "pinakbet" in item_lower:
+        if "vegan" in item_lower or item_lower.startswith("v "):
+            return "Vegan Pinakbet"
+        return "Fish Pinakbet"
 
+    
     return item
 
 
@@ -73,23 +78,39 @@ def get_month(date_str):
         return "Invalid date format. Please use 'YYYY-MM-DD'."
 
 
+# def perform_regression(group):
+#     """Perform linear regression for each group."""
+#     X = group.dropna()['Total']
+#     y = group.dropna()['# of Orders']
+#     X = sm.add_constant(X)
+#     model = sm.OLS(y, X).fit()
+#     return model.params
 def perform_regression(group):
     """Perform linear regression for each group."""
-    X = group.dropna()['Total']
-    y = group.dropna()['# of Orders']
-    X = sm.add_constant(X)
+    clean = group.dropna(subset=['Total', '# of Orders'])
+    if len(clean) < 2:
+        return pd.Series({'const': 0, 'Total': 0})
+    X = sm.add_constant(clean['Total'])
+    y = clean['# of Orders']
     model = sm.OLS(y, X).fit()
     return model.params
 
-
+# def perform_regression2(group):
+#     """Get residuals from regression for each group."""
+#     X = group.dropna()['Total']
+#     y = group.dropna()['# of Orders']
+#     X = sm.add_constant(X)
+#     model = sm.OLS(y, X).fit()
+#     return model.resid
 def perform_regression2(group):
-    """Get residuals from regression for each group."""
-    X = group.dropna()['Total']
-    y = group.dropna()['# of Orders']
-    X = sm.add_constant(X)
+    """Perform linear regression for each group."""
+    clean = group.dropna(subset=['Total', '# of Orders'])
+    if len(clean) < 2:
+        return pd.Series({'const': 0, 'Total': 0})
+    X = sm.add_constant(clean['Total'])
+    y = clean['# of Orders']
     model = sm.OLS(y, X).fit()
     return model.resid
-
 
 def export_to_excel(df, output_filepath):
     """Export dataframe to formatted Excel file."""

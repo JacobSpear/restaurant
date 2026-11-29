@@ -8,3 +8,4 @@ config.py
 unlock/
 .env
 uv.lock
+kape_audit.py

@@ -130,11 +130,8 @@ def main() -> None:
         # Parse Date columns back to datetime.date (CSV round-trip loses the type)
         from datetime import datetime as _dt
         for df in (sales, orders):
-            if "Date" in df.columns and df["Date"].dtype == object:
-                df["Date"] = df["Date"].apply(
-                    lambda x: _dt.strptime(str(x), "%Y-%m-%d").date()
-                    if pd.notna(x) else x
-                )
+            if "Date" in df.columns:
+                df["Date"] = pd.to_datetime(df["Date"]).dt.date
     else:
         from .data_pipeline import build_datasets
 

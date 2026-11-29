@@ -22,11 +22,58 @@ pd.options.mode.chained_assignment = None
 
 
 # ---------------------------------------------------------------------------
+# Kapé Kaya helpers
+# ---------------------------------------------------------------------------
+
+_KAPE_CUTOFF: datetime.date | None = None
+
+
+def _kape_cutoff() -> datetime.date:
+    """Lazy-parse cfg.KAPE_CUTOFF_DATE once."""
+    global _KAPE_CUTOFF
+    if _KAPE_CUTOFF is None:
+        _KAPE_CUTOFF = datetime.datetime.strptime(
+            cfg.KAPE_CUTOFF_DATE, "%Y-%m-%d"
+        ).date()
+    return _KAPE_CUTOFF
+
+
+def _is_kape_service(order_dt: datetime.datetime) -> bool:
+    """True when *order_dt* falls in a Kapé Kaya window.
+
+    Kapé Kaya runs on Saturday mornings 9:00 AM – 12:00 PM,
+    on or after the configured cutoff date.
+    """
+    if order_dt.date() < _kape_cutoff():
+        return False
+    if order_dt.weekday() != 5:          # 5 == Saturday
+        return False
+    return 9 <= order_dt.hour < 12
+
+
+def _classify_kape_item(item: str) -> str | None:
+    """Return a Sales Category for a Kapé Kaya item, or None if unknown."""
+    if item in cfg.KAPE_BEV:
+        return "Kapé Beverage"
+    if item in cfg.KAPE_MERCH:
+        return "Retail"
+    if item in cfg.KAPE_PASTRY:
+        return "Food"
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Toast helpers
 # ---------------------------------------------------------------------------
 
 def _classify_sales_category(row: pd.Series) -> str | None:
     """Assign a sales category to an uncategorised Toast line item."""
+    # --- Kapé Kaya override (checked first) ---
+    if row.get("_kape_service"):
+        kape_cat = _classify_kape_item(row["Menu Item"])
+        if kape_cat is not None:
+            return kape_cat
+
     cat = row["Sales Category"]
     if cat == cat:  # not NaN
         return cat
@@ -72,10 +119,17 @@ def load_toast_sales(
         month = next_month(month)
 
     df = pd.concat(frames).reset_index(drop=True)
-    df["Date"] = [
-        datetime.datetime.strptime(x, "%m/%d/%y %H:%M %p").date()
+
+    # Parse full datetime (need time + weekday for Kapé detection)
+    df["_order_dt"] = [
+        datetime.datetime.strptime(x, "%m/%d/%y %H:%M %p")
         for x in df["Order Date"]
     ]
+    df["Date"] = [dt.date() for dt in df["_order_dt"]]
+
+    # Tag rows that fall in Kapé Kaya service windows
+    df["_kape_service"] = [_is_kape_service(dt) for dt in df["_order_dt"]]
+
     df["Net Receivable"] = np.where(df["Void?"], 0, df["Net Price"])
     df.loc[df["Deferred"] == True, "Sales Category"] = "Gift Card"
     df["Sales Category"] = df.apply(_classify_sales_category, axis=1)
