@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 
 from . import config as cfg
+from .items import load_items, classify_new_items, reload_items
 from .utils import (
     assign_lookup,
     get_after_first_word,
@@ -29,7 +30,6 @@ _KAPE_CUTOFF: datetime.date | None = None
 
 
 def _kape_cutoff() -> datetime.date:
-    """Lazy-parse cfg.KAPE_CUTOFF_DATE once."""
     global _KAPE_CUTOFF
     if _KAPE_CUTOFF is None:
         _KAPE_CUTOFF = datetime.datetime.strptime(
@@ -38,42 +38,51 @@ def _kape_cutoff() -> datetime.date:
     return _KAPE_CUTOFF
 
 
-def _is_kape_service(order_dt: datetime.datetime) -> bool:
-    """True when *order_dt* falls in a Kapé Kaya window.
-
-    Kapé Kaya runs on Saturday mornings 9:00 AM – 12:00 PM,
-    on or after the configured cutoff date.
-    """
-    if order_dt.date() < _kape_cutoff():
+def _is_kape_service(order_date_str):
+    """Check if an Order Date string falls in a kape window."""
+    try:
+        dt = datetime.datetime.strptime(order_date_str, "%m/%d/%y %I:%M %p")
+    except (ValueError, TypeError):
         return False
-    if order_dt.weekday() != 5:          # 5 == Saturday
+    if dt.date() < _kape_cutoff():
         return False
-    return 9 <= order_dt.hour < 12
+    is_kape_day = (dt.weekday() == 5) or (dt.strftime("%Y-%m-%d") in cfg.KAPE_EXTRA_DATES)
+    if not is_kape_day:  # Saturday
+        return False
+    return 8 <= dt.hour < 15
 
 
-def _classify_kape_item(item: str) -> str | None:
-    """Return a Sales Category for a Kapé Kaya item, or None if unknown."""
-    if item in cfg.KAPE_BEV:
-        return "Kapé Beverage"
-    if item in cfg.KAPE_MERCH:
-        return "Retail"
-    if item in cfg.KAPE_PASTRY:
-        return "Food"
+# ---------------------------------------------------------------------------
+# Items-table classification
+# ---------------------------------------------------------------------------
+
+def _build_items_lookup(items_df: pd.DataFrame) -> dict:
+    """Build (menu_item, kape_bool) -> row dict."""
+    lookup = {}
+    for _, row in items_df.iterrows():
+        key = (row["menu_item"], bool(row["kape"]))
+        lookup[key] = row.to_dict()
+    return lookup
+
+
+def _classify_from_items(
+    menu_item: str,
+    kape_service: bool,
+    items_lookup: dict,
+) -> str | None:
+    """Classify using items lookup. Returns sales_category or None."""
+    if kape_service:
+        row = items_lookup.get((menu_item, True))
+        if row is not None:
+            return row["sales_category"]
+    row = items_lookup.get((menu_item, False))
+    if row is not None:
+        return row["sales_category"]
     return None
 
 
-# ---------------------------------------------------------------------------
-# Toast helpers
-# ---------------------------------------------------------------------------
-
-def _classify_sales_category(row: pd.Series) -> str | None:
-    """Assign a sales category to an uncategorised Toast line item."""
-    # --- Kapé Kaya override (checked first) ---
-    if row.get("_kape_service"):
-        kape_cat = _classify_kape_item(row["Menu Item"])
-        if kape_cat is not None:
-            return kape_cat
-
+def _classify_sales_category_legacy(row: pd.Series) -> str | None:
+    """Legacy fallback: config sets + Menu field."""
     cat = row["Sales Category"]
     if cat == cat:  # not NaN
         return cat
@@ -100,8 +109,11 @@ def _classify_sales_category(row: pd.Series) -> str | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# Toast loader
+# ---------------------------------------------------------------------------
+
 def read_toast_month(month_str: str, data_dir: str = ".") -> pd.DataFrame:
-    """Read a single month's Toast sales CSV (``toast_MM_YYYY.csv``)."""
     path = Path(data_dir) / f"toast_{month_str}.csv"
     return pd.read_csv(path, encoding="ISO-8859-1")
 
@@ -111,7 +123,12 @@ def load_toast_sales(
     count: int = cfg.TOAST_MONTHS_COUNT,
     data_dir: str = ".",
 ) -> pd.DataFrame:
-    """Concatenate monthly Toast sales CSVs and clean/categorise them."""
+    """Concatenate monthly Toast sales CSVs and classify them.
+
+    If new items are found, they are LLM-classified, appended to items.csv,
+    and a NewItemsClassified exception is raised so the user can review
+    before the pipeline continues.
+    """
     month = start
     frames: list[pd.DataFrame] = []
     for _ in range(count):
@@ -120,19 +137,47 @@ def load_toast_sales(
 
     df = pd.concat(frames).reset_index(drop=True)
 
-    # Parse full datetime (need time + weekday for Kapé detection)
+    # Parse datetime for Kapé detection
     df["_order_dt"] = [
-        datetime.datetime.strptime(x, "%m/%d/%y %H:%M %p")
+        datetime.datetime.strptime(x, "%m/%d/%y %I:%M %p")
         for x in df["Order Date"]
     ]
     df["Date"] = [dt.date() for dt in df["_order_dt"]]
-
-    # Tag rows that fall in Kapé Kaya service windows
     df["_kape_service"] = [_is_kape_service(dt) for dt in df["_order_dt"]]
 
     df["Net Receivable"] = np.where(df["Void?"], 0, df["Net Price"])
     df.loc[df["Deferred"] == True, "Sales Category"] = "Gift Card"
-    df["Sales Category"] = df.apply(_classify_sales_category, axis=1)
+
+    # --- Detect new items first (raises if any found) ---
+    items_df = load_items(data_dir)
+    known_items = set(items_df["menu_item"].unique())
+    all_items = set(df["Menu Item"].dropna().unique())
+    new_items = sorted(all_items - known_items)
+
+    if new_items:
+        print(f"Found {len(new_items)} new Toast items not in items table.")
+        # This raises NewItemsClassified — pipeline stops for review
+        classify_new_items(new_items, items_df, data_dir)
+
+    # --- Classify using items table, legacy fallback ---
+    items_lookup = _build_items_lookup(items_df)
+
+    cats = []
+    for _, row in df.iterrows():
+        existing = row["Sales Category"]
+        if existing == existing and existing is not None:
+            cats.append(existing)
+            continue
+        item_cat = _classify_from_items(
+            row["Menu Item"], row["_kape_service"], items_lookup
+        )
+        if item_cat is not None:
+            cats.append(item_cat)
+            continue
+        legacy_cat = _classify_sales_category_legacy(row)
+        cats.append(legacy_cat)
+
+    df["Sales Category"] = cats
 
     keep_cols = [
         "Order Id", "Date", "Order Date", "Dining Option", "Master Id",
@@ -152,7 +197,7 @@ def load_toast_orders(data_dir: str = ".") -> pd.DataFrame:
 
     df = pd.concat(frames).reset_index(drop=True)
     df["Date"] = [
-        datetime.datetime.strptime(x, "%m/%d/%y %H:%M %p").date()
+        datetime.datetime.strptime(x, "%m/%d/%y %I:%M %p").date()
         for x in df["Opened"]
     ]
     keep_cols = [
@@ -167,10 +212,7 @@ def compute_service_charge(
     sales: pd.DataFrame,
     orders: pd.DataFrame,
 ) -> pd.DataFrame:
-    """Compute per-order service charge as ``Amount - sum(Net Receivable)``.
-
-    Returns a DataFrame with columns ``[Order Id, Service Charge, Tax on Service]``.
-    """
+    """Compute per-order service charge as Amount - sum(Net Receivable)."""
     totals = sales.groupby("Order Id")["Net Receivable"].sum().to_frame()
     order_amounts = orders[["Order Id", "Amount"]].set_index("Order Id")
     merged = pd.merge(totals, order_amounts, how="outer",
@@ -189,11 +231,10 @@ def compute_service_charge(
 
 
 # ---------------------------------------------------------------------------
-# Tock helpers
+# Tock helpers (unchanged)
 # ---------------------------------------------------------------------------
 
 def _item_to_tuple(item: str) -> list:
-    """Parse a Tock add-on string into ``[qty, item_name, price]``."""
     qty_str = item.split()[0]
     item_name = "Tock " + get_after_first_word(item.split("(")[0])
     price_str = item.split()[-1]
@@ -205,14 +246,12 @@ def _item_to_tuple(item: str) -> list:
 
 
 def _split_addons(addons) -> list[str]:
-    """Split a comma-separated add-on string; return ``[]`` for NaN."""
-    if addons == addons:  # not NaN
+    if addons == addons:
         return addons.split(",")
     return []
 
 
 def _fix_addon_text(text) -> str:
-    """Replace problematic comma usage inside item names."""
     if text == text:
         return text.replace("frozen, fry", "frozen: fry")
     return text
@@ -222,25 +261,19 @@ def load_tock(
     tock_file: str = cfg.TOCK_FILE,
     data_dir: str = ".",
 ) -> tuple[pd.DataFrame, pd.DataFrame, set[str], set[str]]:
-    """Read and process Tock daily-details CSV.
-
-    Returns ``(tock_orders, tock_sales, all_addon_items, event_experiences)``.
-    """
+    """Read and process Tock daily-details CSV."""
     path = Path(data_dir) / tock_file
     tock = pd.read_csv(path)
     tock["Add-ons"] = tock["Add-ons"].apply(_fix_addon_text)
 
-    # Determine event experiences from the data
     all_experiences = unique_values(tock, "Experience")
     event_experiences = all_experiences - cfg.ALC_EXPERIENCES - cfg.TASTING_EXPERIENCES
 
-    # Build runtime dicts that include events
     menu_dict = dict(cfg.MENU_DICT)
     menu_dict["Events"] = event_experiences | cfg.EVENT_UPGRADE
     menu_group_dict = dict(cfg.MENU_GROUP_DICT)
     menu_group_dict["Events"] = event_experiences | cfg.EVENT_UPGRADE
 
-    # --- Build tock_orders ---
     order_id = [x + 3_000_000_000_000_000 for x in tock["Reservation ID"]]
     discount_amount = tock[["Comps", "Outstanding payments"]].max(axis=1)
     tock["Comps"] = discount_amount.copy()
@@ -290,7 +323,6 @@ def load_tock(
         for x in tock_orders["Opened"]
     ]
 
-    # --- Build tock_sales (explode add-ons) ---
     addon_lists = [_split_addons(x) for x in tock["Add-ons"]]
     all_addon_items: set[str] = set()
     rows: list[pd.Series] = []
@@ -313,7 +345,6 @@ def load_tock(
     df = pd.DataFrame(rows)
     df.dropna(subset=["Item Name"], inplace=True)
 
-    # Experience-level rows
     df_exp = tock.loc[tock["Extended price for party"] > 0].copy()
     df_exp["Item Qty"] = df_exp["Party size"]
     df_exp["Item Name"] = df_exp["Experience"]
@@ -322,7 +353,6 @@ def load_tock(
 
     df_all = pd.concat([df, df_exp])
 
-    # Build line-level sales frame
     sales_order_id = [x + 3_000_000_000_000_000 for x in df_all["Reservation ID"]]
     df2 = pd.DataFrame({
         "Order Id": sales_order_id,
@@ -336,7 +366,6 @@ def load_tock(
         "Comps": df_all["Comps"].values,
     })
 
-    # Compute per-item discounts
     df2 = df2.sort_values(
         by=["Order Id", "Add-On?", "Comps"],
         ascending=[True, True, True],
@@ -349,7 +378,6 @@ def load_tock(
         if row["Order Id"] != prev_order:
             av_disc = row["Comps"]
             prev_order = row["Order Id"]
-
         if row["Discount Flag"] and row["Add-On?"]:
             disc = row["Gross Price"]
             av_disc -= disc

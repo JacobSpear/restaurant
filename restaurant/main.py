@@ -29,6 +29,7 @@ from pathlib import Path
 import pandas as pd
 
 from . import config as cfg
+from .items import NewItemsClassified
 from .reports import generate_biweekly_report
 from .summaries import report_table
 
@@ -65,28 +66,18 @@ def upload_to_bigquery(
     project: str = cfg.BQ_PROJECT,
     dataset: str = cfg.BQ_DATASET,
 ) -> None:
-    """Push processed DataFrames to BigQuery (full replace).
+    """Push processed DataFrames to BigQuery (full replace)."""
+    from .items import load_items
+    items = load_items(".")
 
-    Parameters
-    ----------
-    sales : DataFrame
-        The merged, categorised line-item sales data.
-    orders : DataFrame
-        The merged, categorised order-level data.
-    summary : DataFrame or None
-        The all-time daily summary. Skipped if None.
-    project : str
-        Google Cloud project ID.
-    dataset : str
-        BigQuery dataset name.
-    """
-    tables = [("sales", sales), ("orders", orders)]
+    tables = [("sales", sales), ("orders", orders), ("items", items)]
+
     if summary is not None:
         tables.append(("summary", summary))
 
     for name, df in tables:
         destination = f"{project}.{dataset}.{name}"
-        df=df.copy()
+        df = df.copy()
         df.columns = [re.sub(r"[^a-zA-Z0-9_]", "_", col).rstrip("_") for col in df.columns]
         pandas_gbq.to_gbq(df, destination, project_id=project, if_exists="replace")
         print(f"  Uploaded {name} ({len(df):,} rows) to {destination}")
@@ -127,7 +118,6 @@ def main() -> None:
         sales = pd.read_csv("sales.csv", low_memory=False)
         orders = pd.read_csv("orders.csv", low_memory=False)
 
-        # Parse Date columns back to datetime.date (CSV round-trip loses the type)
         from datetime import datetime as _dt
         for df in (sales, orders):
             if "Date" in df.columns:
@@ -136,7 +126,12 @@ def main() -> None:
         from .data_pipeline import build_datasets
 
         print("Loading and merging data...")
-        orders, sales = build_datasets(tock_file=args.tock_file, data_dir=".")
+        try:
+            orders, sales = build_datasets(tock_file=args.tock_file, data_dir=".")
+        except NewItemsClassified as e:
+            print(f"\n{e}")
+            print("\nPipeline stopped. Fix items.csv, then re-run this command.")
+            sys.exit(2)
 
         sales.to_csv("sales.csv", index=False)
         orders.to_csv("orders.csv", index=False)
@@ -170,14 +165,12 @@ def main() -> None:
         report_dir = Path(args.output_dir) / dates["release_dir"]
         report_dir.mkdir(parents=True, exist_ok=True)
 
-        # Bi-weekly summary
         print(f"Generating bi-weekly report for {args.biweekly_start}...")
         generate_biweekly_report(
             args.biweekly_start, orders, sales,
             output_dir=args.output_dir,
         )
 
-        # Kitchen Pars for each week
         try:
             from .weekly_orders import generate_kitchen_pars
 
